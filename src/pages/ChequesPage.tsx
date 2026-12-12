@@ -10,6 +10,7 @@ import type { Cheque, ChequeKind, ChequeStatus, ChequeThirdPartyType } from "../
 import { exportWorkbookToExcel } from "../utils/excel";
 import { formatCurrencyPYG } from "../utils/formatters";
 import { toTitleCase } from "../utils/text";
+import { chequeNumberError, sameExcelCheque } from "../utils/legacyCheques";
 
 type ActiveTab = "emitido" | "recibido";
 type QuickFilter = "todos" | "hoy" | "proximos7" | "mes" | "vencidos";
@@ -37,6 +38,7 @@ type ConfirmAction = {
 } | null;
 
 type ManualChequeForm = {
+  cargaHistoricaExcel: boolean;
   tipo: ChequeKind;
   terceroTipo: ChequeThirdPartyType;
   terceroNombre: string;
@@ -258,11 +260,19 @@ export default function ChequesPage() {
   }
 
   async function saveManualCheque(form: ManualChequeForm) {
+    const numberError = chequeNumberError(form);
+    if (numberError) {
+      setError(numberError);
+      return;
+    }
     setSaving(true);
     setError("");
     try {
       const terceroNombre = toTitleCase(form.terceroNombre.trim());
       const obraNombre = form.obraNombre.trim() ? toTitleCase(form.obraNombre.trim()) : "";
+      if (form.cargaHistoricaExcel && (await getCheques()).some((item) => sameExcelCheque(item, form))) {
+        throw new Error("Posible duplicado: ya existe un cheque con el mismo beneficiario, monto y fechas. Revisá la ficha antes de cargarlo.");
+      }
       const created = await createCheque({
         tipo: form.tipo,
         estado: form.estado,
@@ -282,7 +292,9 @@ export default function ChequesPage() {
         fechaEmisionCheque: form.fechaEmisionCheque,
         fechaCobroCheque: form.fechaCobroCheque,
         fechaVencimientoCheque: form.fechaCobroCheque,
-        observacion: form.observacion.trim() || undefined,
+        observacion: form.cargaHistoricaExcel
+          ? mergeObservation(form.observacion.trim(), "Carga histórica desde planilla Excel.")
+          : form.observacion.trim() || undefined,
         updatedBy: profile?.uid ?? "unknown"
       });
       setCheques((current) => [created, ...current]);
@@ -342,7 +354,7 @@ export default function ChequesPage() {
           </p>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
-          <button className="col-span-2 inline-flex h-11 items-center justify-center gap-2 rounded-md bg-next-blue px-4 text-sm font-black text-white shadow-soft sm:col-span-1" type="button" onClick={() => setShowCreateModal(true)}>
+          <button className="col-span-2 inline-flex h-11 items-center justify-center gap-2 rounded-md bg-next-blue px-4 text-sm font-black text-white shadow-soft sm:col-span-1" type="button" onClick={() => { setError(""); setShowCreateModal(true); }}>
             <PlusCircle className="h-4 w-4" aria-hidden="true" />
             Registrar cheque
           </button>
@@ -572,6 +584,7 @@ export default function ChequesPage() {
         <ManualChequeModal
           saving={saving}
           onClose={() => setShowCreateModal(false)}
+          saveError={error}
           onSave={(form) => void saveManualCheque(form)}
         />
       ) : null}
@@ -611,7 +624,7 @@ function ChequeRow({
   return (
     <tr className={`${rowTone(cheque)} border-b border-slate-100 text-next-text`}>
       <td className="whitespace-nowrap font-bold">{formatDisplayDate(cheque.fechaEmisionCheque)}</td>
-      <td className="whitespace-nowrap font-black">{cheque.numeroCheque}</td>
+      <td className="whitespace-nowrap font-black">{cheque.numeroCheque || "Sin número"}</td>
       <td className="whitespace-nowrap font-bold">{formatDisplayDate(getChequeDueDate(cheque))}</td>
       <td className="min-w-32">
         <DueLabel cheque={cheque} />
@@ -662,7 +675,7 @@ function ChequeCard({
       </div>
       <div className="mt-3 grid gap-2 text-sm">
         <MobileLine label="Faltan" value={<DueLabel cheque={cheque} />} />
-        <MobileLine label="Nro cheque" value={cheque.numeroCheque} />
+        <MobileLine label="Nro cheque" value={cheque.numeroCheque || "Sin número"} />
         <MobileLine label="Estado" value={displayState(cheque)} />
         <MobileLine label="Obra" value={cheque.obraNombre} />
         <MobileLine label="Banco" value={cheque.bancoCheque || ""} />
@@ -721,14 +734,17 @@ function ChequeActions({
 function ManualChequeModal({
   onClose,
   onSave,
-  saving
+  saving,
+  saveError
 }: {
   onClose: () => void;
   onSave: (form: ManualChequeForm) => void;
   saving: boolean;
+  saveError: string;
 }) {
   const today = getTodayLocal();
   const [form, setForm] = useState<ManualChequeForm>({
+    cargaHistoricaExcel: false,
     tipo: "emitido",
     terceroTipo: "proveedor",
     terceroNombre: "",
@@ -747,6 +763,7 @@ function ManualChequeModal({
     setForm((current) => ({
       ...current,
       tipo,
+      cargaHistoricaExcel: tipo === "emitido" && current.cargaHistoricaExcel,
       terceroTipo: tipo === "recibido" ? "cliente" : "proveedor",
       estado: tipo === "recibido" ? "recibido" : "emitido"
     }));
@@ -759,8 +776,9 @@ function ManualChequeModal({
       setFormError(form.tipo === "recibido" ? "Carga el cliente o pagador." : "Carga el proveedor o beneficiario.");
       return;
     }
-    if (!numeroCheque) {
-      setFormError("Carga el numero de cheque.");
+    const numberError = chequeNumberError(form);
+    if (numberError) {
+      setFormError(numberError);
       return;
     }
     if (form.monto <= 0) {
@@ -821,7 +839,7 @@ function ManualChequeModal({
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 sm:overflow-visible sm:px-5">
-          {formError ? <div className="pt-4"><Notice tone="error" text={formError} /></div> : null}
+          {formError || saveError ? <div className="pt-4"><Notice tone="error" text={formError || saveError} /></div> : null}
 
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
             <Field label="Tipo">
@@ -848,7 +866,19 @@ function ManualChequeModal({
             <Field label="Monto">
               <CurrencyInput value={form.monto} onValueChange={(value) => setForm({ ...form, monto: value })} />
             </Field>
-            <Field label="Nro de cheque">
+            {form.tipo === "emitido" ? (
+              <label className="flex items-start gap-2 rounded-md border border-slate-200 p-2 text-xs font-semibold sm:col-span-2">
+                <input type="checkbox" checked={form.cargaHistoricaExcel} onChange={(event) => {
+                  setForm({ ...form, cargaHistoricaExcel: event.target.checked });
+                  setFormError("");
+                }} />
+                <span>
+                  Carga histórica desde Excel
+                  <span className="block text-next-muted">Solo cheques emitidos antes del 12/12/2026. Dejá en blanco el número si no consta en la planilla.</span>
+                </span>
+              </label>
+            ) : null}
+            <Field label={form.cargaHistoricaExcel ? "Nro de cheque (si está disponible)" : "Nro de cheque"}>
               <input className="field" value={form.numeroCheque} onChange={(event) => setForm({ ...form, numeroCheque: event.target.value })} />
             </Field>
             <Field label="Banco">
@@ -915,7 +945,7 @@ function ChequeDetailModal({
         <div className="mb-5 flex items-start justify-between gap-3">
           <div>
             <p className="text-xs font-black uppercase text-next-blue">Detalle de cheque</p>
-            <h2 className="mt-1 text-xl font-black text-next-text">{cheque.numeroCheque}</h2>
+            <h2 className="mt-1 text-xl font-black text-next-text">{cheque.numeroCheque || "Cheque sin número"}</h2>
             <p className="mt-1 text-sm font-semibold text-next-muted">{cheque.tipo === "emitido" ? "Emitido" : "Recibido"} · {displayState(cheque)}</p>
           </div>
           <button className="icon-button" type="button" onClick={onClose}>
@@ -1323,10 +1353,11 @@ function quickLabel(filter: QuickFilter) {
 }
 
 function statusChangeTitle(cheque: Cheque, nextStatus: ChequeStatus) {
-  if (nextStatus === "debitado") return `Marcar cheque ${cheque.numeroCheque} como pagado`;
-  if (nextStatus === "cobrado") return `Marcar cheque ${cheque.numeroCheque} como cobrado`;
-  if (nextStatus === "anulado") return `Anular cheque ${cheque.numeroCheque}`;
-  return `Actualizar cheque ${cheque.numeroCheque}`;
+  const label = cheque.numeroCheque || "sin número";
+  if (nextStatus === "debitado") return `Marcar cheque ${label} como pagado`;
+  if (nextStatus === "cobrado") return `Marcar cheque ${label} como cobrado`;
+  if (nextStatus === "anulado") return `Anular cheque ${label}`;
+  return `Actualizar cheque ${label}`;
 }
 
 function mergeObservation(current: string | undefined, next: string) {
@@ -1336,6 +1367,7 @@ function mergeObservation(current: string | undefined, next: string) {
 }
 
 function findPossibleDuplicate(allCheques: Cheque[], cheque: Cheque, draft: { numeroCheque: string; bancoCheque: string; monto: string }) {
+  if (!draft.numeroCheque.trim()) return undefined;
   return allCheques.find((item) =>
     item.id !== cheque.id &&
     item.numeroCheque.trim().toLowerCase() === draft.numeroCheque.trim().toLowerCase() &&
